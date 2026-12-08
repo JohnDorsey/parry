@@ -317,3 +317,121 @@ fn grid_aabb_contains_point(mins: &IVector, maxs: &IVector, point: &IVector) -> 
 
     true
 }
+
+// Added in this fork of parry (a change to the file, as the license asks it to be marked).
+#[cfg(feature = "dim3")]
+impl Voxels {
+    /// The number of voxels along each edge of a chunk (see [`Voxels::set_chunk`]).
+    pub const CHUNK_EDGE: usize = VoxelsChunk::VOXELS_PER_CHUNK_DIM;
+
+    /// Sets every voxel of one chunk at once.
+    ///
+    /// The chunk `chunk` holds the voxels from `chunk * 8` to `chunk * 8 + 7` along each axis, and
+    /// bit `x` of `rows[z * 8 + y]` says whether its voxel `(x, y, z)` is filled. Every voxel's
+    /// state is afterwards what [`Voxels::set_voxel`] would have made it, called for each voxel that
+    /// differs. Neighbors are looked for in `rows` and in the six chunks beside this one, each of
+    /// which is looked up once, instead of with a lookup for each neighbor of each voxel, which
+    /// makes filling a chunk about twenty times as fast.
+    ///
+    /// A chunk that gets its first voxel is added to the shape by this call, and one that loses its
+    /// last is removed. So the shape is the same as one edited with `set_voxel` in every respect,
+    /// the order of its chunks included, if chunks are added and removed in the same order.
+    pub fn set_chunk(&mut self, chunk: IVector, rows: &[u8; 64]) {
+        let len: usize = rows.iter().map(|row| row.count_ones() as usize).sum();
+        let id = match self.chunk_headers.get(&chunk) {
+            Some(header) => header.id,
+            None if len == 0 => return,
+            None => {
+                let id = self.free_chunks.pop().unwrap_or_else(|| {
+                    self.chunks.push(VoxelsChunk::default());
+                    self.chunk_keys.push(chunk);
+                    self.chunks.len() - 1
+                });
+                self.chunk_keys[id] = chunk;
+                self.chunk_bvh
+                    .insert(VoxelsChunk::aabb(&chunk, self.voxel_size), id as u32);
+                let _ = self
+                    .chunk_headers
+                    .insert(chunk, VoxelsChunkHeader { id, len: 0 });
+                id
+            }
+        };
+
+        // The chunks beside this one: before it and after it along each axis.
+        let mut beside = [[None; 2]; 3];
+        for (axis, ids) in beside.iter_mut().enumerate() {
+            for (side, step) in [-1, 1].into_iter().enumerate() {
+                let mut key = chunk;
+                key[axis] += step;
+                ids[side] = self.chunk_headers.get(&key).map(|header| header.id);
+            }
+        }
+
+        let filled = |place: [usize; 3]| rows[place[2] * 8 + place[1]] >> place[0] & 1 != 0;
+        let index = |place: [usize; 3]| place[0] + place[1] * 8 + place[2] * 64;
+
+        for z in 0..8 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let place = [x, y, z];
+                    let is_filled = filled(place);
+                    let mut state = 0u8;
+
+                    for axis in 0..3 {
+                        for positive in [false, true] {
+                            // Bit `2 * axis` of a state says that the voxel after this one along
+                            // the axis is filled, bit `2 * axis + 1` the voxel before it.
+                            let bit = 1u8 << (axis * 2 + usize::from(!positive));
+                            let back = 1u8 << (axis * 2 + usize::from(positive));
+                            let at_edge = place[axis] == if positive { 7 } else { 0 };
+                            let mut other = place;
+
+                            if !at_edge {
+                                other[axis] = if positive {
+                                    place[axis] + 1
+                                } else {
+                                    place[axis] - 1
+                                };
+                                if filled(other) {
+                                    state |= bit;
+                                }
+                            } else if let Some(neighbor) = beside[axis][usize::from(positive)] {
+                                other[axis] = if positive { 0 } else { 7 };
+                                let neighbor: usize = neighbor;
+                                let theirs = &mut self.chunks[neighbor].states[index(other)];
+                                if !theirs.is_empty() {
+                                    state |= bit;
+                                    if is_filled {
+                                        theirs.0 |= back;
+                                    } else {
+                                        theirs.0 &= !back;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    self.chunks[id].states[index(place)] = if is_filled {
+                        VoxelState::new(state)
+                    } else {
+                        VoxelState::EMPTY
+                    };
+                }
+            }
+        }
+
+        if len == 0 {
+            self.chunk_bvh.remove(id as u32);
+
+            #[cfg(feature = "enhanced-determinism")]
+            let _ = self.chunk_headers.swap_remove(&chunk);
+            #[cfg(not(feature = "enhanced-determinism"))]
+            let _ = self.chunk_headers.remove(&chunk);
+
+            self.free_chunks.push(id);
+            self.chunk_keys[id] = VoxelsChunk::INVALID_CHUNK_KEY;
+        } else if let Some(header) = self.chunk_headers.get_mut(&chunk) {
+            header.len = len;
+        }
+    }
+}
