@@ -22,6 +22,9 @@ impl WorkspaceData for VoxelsShapeContactManifoldsWorkspace<3> {
     }
 }
 
+/// How much farther than `prediction` from a voxel a leaf is looked for: over the `0.01` that a point may be outside the voxel and still be kept, and the rounding.
+const NEAR_SLACK: Real = 0.02;
+
 /// Computes the contact manifold between voxels and a composite shape, both represented as a `Shape` trait-object.
 pub fn contact_manifolds_voxels_composite_shape_shapes<ManifoldData, ContactData>(
     dispatcher: &dyn PersistentQueryDispatcher<ManifoldData, ContactData>,
@@ -54,6 +57,20 @@ pub fn contact_manifolds_voxels_composite_shape_shapes<ManifoldData, ContactData
     }
 }
 
+/// Which leaves of the composite shape are tried against a voxel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LeavesTried {
+    /// Those that touch the voxel's canonical shape's box, as before, and are within `prediction` of the voxel itself: a leaf that is not cannot make a
+    /// contact point that is kept and is within `prediction` of the leaf (see the filter below), and tried all the same it makes a manifold with no such point in it.
+    Near,
+    /// Every leaf that the voxel's canonical shape touches. The canonical shape of a voxel reaches through the solid (to the
+    /// bounds of the composite shape's box) on each side that has another voxel against it, so a voxel of a large body
+    /// that is deep in a composite shape is tried against every leaf in a large part of it. What was done before `Near`; kept
+    /// to check it against (the tests do; nothing else makes it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Canonical,
+}
+
 /// Computes the contact manifold between voxels and a composite shape.
 pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     dispatcher: &dyn PersistentQueryDispatcher<ManifoldData, ContactData>,
@@ -64,6 +81,33 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     manifolds: &mut Vec<ContactManifold<ManifoldData, ContactData>>,
     workspace: &mut Option<ContactManifoldsWorkspace>,
     flipped: bool,
+) where
+    ManifoldData: Default + Clone,
+    ContactData: Default + Copy,
+{
+    contact_manifolds_voxels_composite_shape_impl(
+        dispatcher,
+        pos12,
+        voxels1,
+        shape2,
+        prediction,
+        manifolds,
+        workspace,
+        flipped,
+        LeavesTried::Near,
+    );
+}
+
+pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, ContactData>(
+    dispatcher: &dyn PersistentQueryDispatcher<ManifoldData, ContactData>,
+    pos12: &Pose,
+    voxels1: &Voxels,
+    shape2: &dyn CompositeShape,
+    prediction: Real,
+    manifolds: &mut Vec<ContactManifold<ManifoldData, ContactData>>,
+    workspace: &mut Option<ContactManifoldsWorkspace>,
+    flipped: bool,
+    leaves_tried: LeavesTried,
 ) where
     ManifoldData: Default + Clone,
     ContactData: Default + Copy,
@@ -80,6 +124,7 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     let deformable = shape2.is_deformable();
 
     let radius1 = voxels1.voxel_size() / 2.0;
+    let pos21 = pos12.inverse();
 
     let aabb1 = voxels1.local_aabb();
     let aabb2_1 = shape2.bvh().root_aabb().transform_by(pos12);
@@ -96,6 +141,26 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
             if vox_type1 == VoxelType::Empty || vox_type1 == VoxelType::Interior {
                 continue;
             }
+
+            // A leaf is tried only if it is near the voxel itself (within `prediction` of it, and `NEAR_SLACK` more), as well as touching its canonical shape's box as before: a point
+            // that is kept is on the voxel (within `0.01` of it, see the filter below) and at most `prediction` from the leaf, so a leaf that is not that near cannot make one that
+            // the solver takes. (It can make points that are farther than `prediction` from a leaf that is: on a leaf that is turned against the voxel's face, the points
+            // of the face that are farther from it, for the voxels that have them; those are not made when no voxel near the leaf has the same canonical shape as the one they are
+            // in.) A voxel of a body that is deep in the composite shape, with the canonical shape that reaches through the solid, was tried against every leaf in a large part of
+            // it before, and made a manifold for each, nearly all of them with no point.
+            let near_aabb2 = if leaves_tried == LeavesTried::Near {
+                let aabb = Aabb::new(
+                    vox1.center - radius1 - Vector::splat(prediction + NEAR_SLACK),
+                    vox1.center + radius1 + Vector::splat(prediction + NEAR_SLACK),
+                )
+                .transform_by(&pos21);
+                if bvh2.intersect_aabb(&aabb).next().is_none() {
+                    continue;
+                }
+                Some(aabb)
+            } else {
+                None
+            };
 
             // PERF: could we avoid repeated BVH traversals involving the same canonical shape?
             //       The issue is that we need to figure out what contact manifolds are associated
@@ -270,9 +335,15 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
             };
 
             let canon_aabb1_2 = canonical_shape1.compute_aabb(&canonical_pose12.inverse());
-
-            for leaf_id in bvh2.intersect_aabb(&canon_aabb1_2) {
-                detect_hit(leaf_id);
+            // (A leaf that touches each of two boxes of the axes touches the box that is where they overlap, so this is the leaves that touch both.)
+            let wanted = match &near_aabb2 {
+                Some(near) => canon_aabb1_2.intersection(near),
+                None => Some(canon_aabb1_2),
+            };
+            if let Some(wanted) = wanted {
+                for leaf_id in bvh2.intersect_aabb(&wanted) {
+                    detect_hit(leaf_id);
+                }
             }
         }
     }
@@ -294,4 +365,304 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     workspace
         .sub_detectors
         .retain(|_, detector| detector.timestamp == new_timestamp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::{IVector, Rotation};
+    use crate::query::DefaultQueryDispatcher;
+    use crate::shape::{Compound, SharedShape};
+    use alloc::{format, string::String};
+    use oorandom::Rand32;
+
+    type Manifold = ContactManifold<(), ()>;
+
+    fn between(random: &mut Rand32, least: f32, most: f32) -> Real {
+        (least + (most - least) * random.rand_float()) as Real
+    }
+
+    /// A body of voxels as big as `size`, with random holes that leave most of it, so that it has inside voxels and some with a free face.
+    fn body(random: &mut Rand32, size: [i64; 3]) -> Voxels {
+        let mut coordinates = Vec::new();
+        for x in 0..size[0] {
+            for y in 0..size[1] {
+                for z in 0..size[2] {
+                    if random.rand_float() < 0.9 {
+                        coordinates.push(IVector::new(x as _, y as _, z as _));
+                    }
+                }
+            }
+        }
+        Voxels::new(Vector::new(1.0, 1.0, 1.0), &coordinates)
+    }
+
+    /// Boxes in a region around a body of `size` voxels, some turned: as many as a brick of terrain with a hole in it has.
+    fn boxes(random: &mut Rand32, size: [i64; 3], count: u32, turned: f32) -> Compound {
+        let mut shapes = Vec::new();
+        for _ in 0..count {
+            let centre = Vector::new(
+                between(random, -3.0, size[0] as f32 + 3.0),
+                between(random, -3.0, size[1] as f32 + 3.0),
+                between(random, -3.0, size[2] as f32 + 3.0),
+            );
+            let half = (
+                between(random, 0.3, 2.5),
+                between(random, 0.3, 2.5),
+                between(random, 0.3, 2.5),
+            );
+            let turn = if random.rand_float() < turned {
+                Rotation::from_axis_angle(
+                    Vector::new(between(random, -1.0, 1.0), between(random, -1.0, 1.0), 1.0)
+                        .normalize(),
+                    between(random, 0.0, 3.0),
+                )
+            } else {
+                Rotation::IDENTITY
+            };
+            shapes.push((
+                Pose::from_parts(centre, turn),
+                SharedShape::cuboid(half.0, half.1, half.2),
+            ));
+        }
+        Compound::new(shapes)
+    }
+
+    /// What a step made of the contacts that the solver takes (those within `prediction`), in a form that is the same when they are: for each manifold that has a point,
+    /// the leaf and the points (`flipped` says which of the two ids of a manifold is the leaf's). (Not the voxel that a manifold is said to be of: the first that is near it is, and which that is does not matter to anything.)
+    fn points_of(
+        manifolds: &[Manifold],
+        prediction: Real,
+        deepest: Real,
+        flipped: bool,
+    ) -> Vec<(u32, Vec<String>)> {
+        let mut found: Vec<_> = manifolds
+            .iter()
+            .map(|manifold| {
+                (
+                    if flipped {
+                        manifold.subshape1
+                    } else {
+                        manifold.subshape2
+                    },
+                    manifold
+                        .points
+                        .iter()
+                        .filter(|point| point.dist <= prediction && point.dist >= -deepest)
+                        .map(|point| {
+                            format!(
+                                "{:?} {:?} {:?} {:?} {:?}",
+                                point.local_p1, point.local_p2, point.dist, point.fid1, point.fid2
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .filter(|(_, points)| !points.is_empty())
+            .collect();
+        found.sort();
+        found
+    }
+
+    struct Run {
+        manifolds: Vec<Manifold>,
+        workspace: Option<ContactManifoldsWorkspace>,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self {
+                manifolds: Vec::new(),
+                workspace: None,
+            }
+        }
+
+        fn step(
+            &mut self,
+            tried: LeavesTried,
+            pose: &Pose,
+            voxels: &Voxels,
+            boxes: &Compound,
+            prediction: Real,
+            flipped: bool,
+        ) {
+            contact_manifolds_voxels_composite_shape_impl(
+                &DefaultQueryDispatcher,
+                pose,
+                voxels,
+                boxes,
+                prediction,
+                &mut self.manifolds,
+                &mut self.workspace,
+                flipped,
+                tried,
+            );
+        }
+    }
+
+    /// Makes steps of bodies of voxels in boxes, `turned` being how many of the boxes are turned, and checks that the leaves tried only where they are near the voxel make the
+    /// contacts that every leaf the canonical shape touches does, in the first step and in the steps after it (which keep the manifolds that are there), with the voxels first
+    /// or second, for the points that are at most `deepest` into a leaf. Returns the number of manifolds with a point that were checked, and the number of manifolds there were with
+    /// every leaf and with only the near ones.
+    fn compare(turned: f32, deepest: Real) -> (usize, usize, usize) {
+        let (mut manifolds_with_every_leaf, mut manifolds_with_the_near_ones, mut checked) =
+            (0, 0, 0);
+        for seed in 0..80 {
+            let mut random = Rand32::new(seed);
+            let size = [
+                4 + i64::from(random.rand_range(0..6)),
+                3 + i64::from(random.rand_range(0..4)),
+                4 + i64::from(random.rand_range(0..6)),
+            ];
+            let voxels = body(&mut random, size);
+            let count = 10 + random.rand_range(0..60);
+            let boxes = boxes(&mut random, size, count, turned);
+            let prediction = between(&mut random, 0.02, 0.2);
+            let flipped = seed % 2 == 1;
+            let mut every = Run::new();
+            let mut near = Run::new();
+            let mut translation = Vector::new(
+                between(&mut random, -1.0, 1.0),
+                between(&mut random, -1.0, 1.0),
+                between(&mut random, -1.0, 1.0),
+            );
+            let mut turn = if seed % 3 == 0 {
+                Rotation::IDENTITY
+            } else {
+                Rotation::from_axis_angle(
+                    Vector::new(0.3, 1.0, 0.2).normalize(),
+                    between(&mut random, 0.0, 3.0),
+                )
+            };
+            for step in 0..4 {
+                let pose = Pose::from_parts(translation, turn);
+                every.step(
+                    LeavesTried::Canonical,
+                    &pose,
+                    &voxels,
+                    &boxes,
+                    prediction,
+                    flipped,
+                );
+                near.step(
+                    LeavesTried::Near,
+                    &pose,
+                    &voxels,
+                    &boxes,
+                    prediction,
+                    flipped,
+                );
+                let found_near = points_of(&near.manifolds, prediction, deepest, flipped);
+                let found_every = points_of(&every.manifolds, prediction, deepest, flipped);
+                let only_near: Vec<_> = found_near
+                    .iter()
+                    .filter(|manifold| !found_every.contains(manifold))
+                    .collect();
+                let only_every: Vec<_> = found_every
+                    .iter()
+                    .filter(|manifold| !found_near.contains(manifold))
+                    .collect();
+                assert!(
+                    only_near.is_empty() && only_every.is_empty(),
+                    "seed {seed}, step {step}, flipped {flipped}: only with the near leaves {only_near:?}, only with every leaf {only_every:?}"
+                );
+                manifolds_with_every_leaf += every.manifolds.len();
+                manifolds_with_the_near_ones += near.manifolds.len();
+                checked += found_near.len();
+                translation += Vector::new(
+                    between(&mut random, -0.05, 0.05),
+                    between(&mut random, -0.05, 0.05),
+                    between(&mut random, -0.05, 0.05),
+                );
+                turn = Rotation::from_axis_angle(
+                    Vector::new(0.1, 1.0, 0.3).normalize(),
+                    between(&mut random, -0.03, 0.03),
+                ) * turn;
+            }
+        }
+        (
+            checked,
+            manifolds_with_every_leaf,
+            manifolds_with_the_near_ones,
+        )
+    }
+
+    /// For boxes that are not turned (those of terrain), the leaves tried only where they are near make the contacts that the solver takes (those that are within
+    /// `prediction`, and no deeper than a voxel: a body that moves no more than a voxel in a step is not deeper) that every leaf that the canonical shape touches does.
+    #[test]
+    fn near_leaves_make_the_contacts_of_every_leaf_against_boxes_that_are_not_turned() {
+        let (checked, every, near) = compare(0.0, 1.0);
+        // (The test is of something if there were contacts, and if there were manifolds with none to leave out.)
+        assert!(checked > 200, "{checked} manifolds with points");
+        assert!(near * 2 < every, "{near} against {every}");
+    }
+
+    /// The same for boxes that are turned, half of them. (Deeper than a voxel and a half, a box makes points of a face that are not by it, and which of those are kept depends
+    /// on which voxels have been tried.)
+    #[test]
+    fn near_leaves_make_the_contacts_of_every_leaf_against_boxes_that_are_turned() {
+        let (checked, every, near) = compare(0.5, 1.0);
+        assert!(checked > 100, "{checked} manifolds with points");
+        assert!(near * 2 < every, "{near} against {every}");
+    }
+
+    /// A body that is deep in a composite shape makes manifolds for the leaves at its surface, not for every leaf that its inside is in.
+    #[test]
+    fn a_body_deep_in_boxes_makes_manifolds_only_where_it_touches() {
+        let voxels = Voxels::new(
+            Vector::new(1.0, 1.0, 1.0),
+            &(0..20)
+                .flat_map(|x| (0..6).flat_map(move |y| (0..20).map(move |z| IVector::new(x, y, z))))
+                .collect::<Vec<_>>(),
+        );
+        // A slab of boxes that the body is in, a metre of each box beyond its surface: every box is under the body's top and around its sides.
+        let mut shapes = Vec::new();
+        for x in 0..10 {
+            for z in 0..10 {
+                for y in 0..3 {
+                    shapes.push((
+                        Pose::from_parts(
+                            Vector::new(
+                                x as Real * 2.0 + 1.0,
+                                y as Real * 2.0 + 1.0,
+                                z as Real * 2.0 + 1.0,
+                            ),
+                            Rotation::IDENTITY,
+                        ),
+                        SharedShape::cuboid(1.0, 1.0, 1.0),
+                    ));
+                }
+            }
+        }
+        let boxes = Compound::new(shapes);
+        let mut run = Run::new();
+        run.step(
+            LeavesTried::Near,
+            &Pose::from_parts(Vector::new(0.5, 0.0, 0.5), Rotation::IDENTITY),
+            &voxels,
+            &boxes,
+            0.1,
+            false,
+        );
+        let mut every = Run::new();
+        every.step(
+            LeavesTried::Canonical,
+            &Pose::from_parts(Vector::new(0.5, 0.0, 0.5), Rotation::IDENTITY),
+            &voxels,
+            &boxes,
+            0.1,
+            false,
+        );
+        assert_eq!(
+            points_of(&run.manifolds, 0.1, 1.0, false),
+            points_of(&every.manifolds, 0.1, 1.0, false)
+        );
+        // (Of 600 voxels of the surface and 300 boxes there are some thousands of pairs that overlap.)
+        assert!(
+            every.manifolds.len() > 10 * run.manifolds.len(),
+            "{} against {}",
+            run.manifolds.len(),
+            every.manifolds.len()
+        );
+    }
 }
