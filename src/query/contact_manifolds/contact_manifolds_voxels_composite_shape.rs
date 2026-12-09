@@ -1,5 +1,5 @@
 use crate::bounding_volume::Aabb;
-use crate::math::{Pose, Real, Vector};
+use crate::math::{IVector, Pose, Real, Vector};
 use crate::query::details::{
     CanonicalVoxelShape, VoxelsShapeContactManifoldsWorkspace, VoxelsShapeSubDetector,
 };
@@ -8,9 +8,9 @@ use crate::query::{
     TypedWorkspaceData, WorkspaceData,
 };
 use crate::shape::{CompositeShape, Cuboid, Shape, SupportMap, VoxelType, Voxels};
-use crate::utils::hashmap::Entry;
+use crate::utils::hashmap::{Entry, HashMap};
 use crate::utils::PoseOpt;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 
 impl WorkspaceData for VoxelsShapeContactManifoldsWorkspace<3> {
     fn as_typed_workspace_data(&self) -> TypedWorkspaceData<'_> {
@@ -22,7 +22,8 @@ impl WorkspaceData for VoxelsShapeContactManifoldsWorkspace<3> {
     }
 }
 
-/// How much farther than `prediction` from a voxel a leaf is looked for: over the `0.01` that a point may be outside the voxel and still be kept, and the rounding.
+/// How much farther from a voxel a leaf is looked for than the voxel's own size and `prediction` (see [`LeavesTried::Near`]): over the `0.01` that a point may be outside the voxel
+/// and still be kept, and the rounding.
 const NEAR_SLACK: Real = 0.02;
 
 /// Computes the contact manifold between voxels and a composite shape, both represented as a `Shape` trait-object.
@@ -60,8 +61,10 @@ pub fn contact_manifolds_voxels_composite_shape_shapes<ManifoldData, ContactData
 /// Which leaves of the composite shape are tried against a voxel.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LeavesTried {
-    /// Those that touch the voxel's canonical shape's box, as before, and are within `prediction` of the voxel itself: a leaf that is not cannot make a
-    /// contact point that is kept and is within `prediction` of the leaf (see the filter below), and tried all the same it makes a manifold with no such point in it.
+    /// Those that touch the voxel's canonical shape's box, as before, and are within a voxel's size and `prediction` of the voxel itself. A point is kept only if it is on the voxel
+    /// (see the filter below), and a solver of bodies that move less than a voxel's size in a step (the ones this is for) takes no point that is farther than that from its other
+    /// shape, so a leaf that is not that near makes nothing that the solver can take, and tried all the same it makes a manifold with no point in it (**the same manifolds are made,
+    /// in the same order, named for the same voxels and with the same points, for every manifold that has a point within that of its leaf**; the tests check it).
     Near,
     /// Every leaf that the voxel's canonical shape touches. The canonical shape of a voxel reaches through the solid (to the
     /// bounds of the composite shape's box) on each side that has another voxel against it, so a voxel of a large body
@@ -133,7 +136,35 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
         maxs: aabb2_1.maxs + radius1 * 10.0,
     };
 
+    // What the manifolds were, and in what order, before leaves were tried only where they are near (the solver takes the contacts of a pair in the order of its manifolds, and the
+    // results of two orders are not the same to the bit): the manifold of a canonical shape and a leaf is where the first voxel with that canonical shape would have had it, in
+    // order of voxel, and in the order of the tree among the leaves; and it is named for that voxel.
+    let mut groups: HashMap<[u32; 2], (u32, u32)> = HashMap::default();
+    let mut leaf_ranks: HashMap<u32, u32> = HashMap::default();
+    // The place of each manifold in that order, in the order the manifolds are in now.
+    let mut places: Vec<(u32, u32)> = Vec::new();
+
     if let Some(intersection_aabb1) = aabb1.intersection(&aabb2_1) {
+        // (The voxels that are gone over are those in this range of the grid.)
+        let [region_mins, region_maxs] =
+            voxels1.voxel_range_intersecting_local_aabb(&intersection_aabb1);
+        if leaves_tried == LeavesTried::Near {
+            for vox1 in voxels1.voxels_intersecting_local_aabb(&intersection_aabb1) {
+                let vox_type1 = vox1.state.voxel_type();
+                if vox_type1 == VoxelType::Empty || vox_type1 == VoxelType::Interior {
+                    continue;
+                }
+                let next = groups.len() as u32;
+                let _ = groups
+                    .entry(CanonicalVoxelShape::from_voxel(voxels1, &vox1).workspace_key)
+                    .or_insert((next, vox1.linear_id.flat_id() as u32));
+            }
+            let root = bvh2.root_aabb();
+            for (rank, leaf) in bvh2.intersect_aabb(&root).enumerate() {
+                let _ = leaf_ranks.insert(leaf, rank as u32);
+            }
+        }
+
         for vox1 in voxels1.voxels_intersecting_local_aabb(&intersection_aabb1) {
             let vox_type1 = vox1.state.voxel_type();
 
@@ -142,18 +173,13 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
                 continue;
             }
 
-            // A leaf is tried only if it is near the voxel itself (within `prediction` of it, and `NEAR_SLACK` more), as well as touching its canonical shape's box as before: a point
-            // that is kept is on the voxel (within `0.01` of it, see the filter below) and at most `prediction` from the leaf, so a leaf that is not that near cannot make one that
-            // the solver takes. (It can make points that are farther than `prediction` from a leaf that is: on a leaf that is turned against the voxel's face, the points
-            // of the face that are farther from it, for the voxels that have them; those are not made when no voxel near the leaf has the same canonical shape as the one they are
-            // in.) A voxel of a body that is deep in the composite shape, with the canonical shape that reaches through the solid, was tried against every leaf in a large part of
-            // it before, and made a manifold for each, nearly all of them with no point.
+            // A leaf is tried only if it is near the voxel itself (see `LeavesTried::Near`), as well as touching its canonical shape's box as before. A voxel of a body that is deep in
+            // the composite shape, with the canonical shape that reaches through the solid, was tried against every leaf in a large part of it before, and made a manifold for each,
+            // nearly all of them with no point. (A manifold that is made has its points, of every distance, and each is kept for the voxel it is on, as the voxels would have kept it:
+            // below, where the points are asked which voxels they are on, and not the voxels which points they have.)
             let near_aabb2 = if leaves_tried == LeavesTried::Near {
-                let aabb = Aabb::new(
-                    vox1.center - radius1 - Vector::splat(prediction + NEAR_SLACK),
-                    vox1.center + radius1 + Vector::splat(prediction + NEAR_SLACK),
-                )
-                .transform_by(&pos21);
+                let reach = radius1 * 3.0 + Vector::splat(prediction + NEAR_SLACK);
+                let aabb = Aabb::new(vox1.center - reach, vox1.center + reach).transform_by(&pos21);
                 if bvh2.intersect_aabb(&aabb).next().is_none() {
                     continue;
                 }
@@ -167,6 +193,7 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
             //       to that canonical shape so we can update the included contact bitmask (and
             //       one way of figuring this out is to re-traverse the bvh).
             let canon1 = CanonicalVoxelShape::from_voxel(voxels1, &vox1);
+            let group = groups.get(&canon1.workspace_key).copied().unwrap_or((0, 0));
             let (canonical_center1, canonical_shape1) = canon1.cuboid(voxels1, &vox1, domain2_1);
             let canonical_pose12 = Pose::from_translation(-canonical_center1) * pos12;
 
@@ -189,6 +216,9 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
                                 };
 
                                 manifolds.push(manifold);
+                                if leaves_tried == LeavesTried::Near {
+                                    places.push((group.0, leaf_ranks[&leaf2]));
+                                }
                                 (sub_detector, false)
                             } else {
                                 (sub_detector, true)
@@ -201,7 +231,11 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
                                 timestamp: new_timestamp,
                             };
 
-                            let vox_id = vox1.linear_id.flat_id() as u32;
+                            let vox_id = if leaves_tried == LeavesTried::Near {
+                                group.1
+                            } else {
+                                vox1.linear_id.flat_id() as u32
+                            };
                             let (id1, id2) = if flipped {
                                 (leaf2, vox_id)
                             } else {
@@ -212,6 +246,9 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
                                 id2,
                                 ManifoldData::default(),
                             ));
+                            if leaves_tried == LeavesTried::Near {
+                                places.push((group.0, leaf_ranks[&leaf2]));
+                            }
 
                             (entry.insert(sub_detector), false)
                         }
@@ -301,35 +338,85 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
                         manifold.local_n1
                     };
 
-                    for (i, pt) in manifold.points.iter().enumerate() {
-                        if pt.dist < 0.0 {
-                            // If this is a penetration, double-check that we are not hitting the
-                            // interior of the infinitely expanded canonical shape by checking if
-                            // the opposite normal had led to a better vector.
-                            let cuboid1 = Cuboid::new(radius1);
-                            let sp1 = cuboid1.local_support_point(-penetration_dir1) + vox1.center;
-                            let sm2 = part_shape2
-                                .as_support_map()
-                                .expect("Unsupported collision pair.");
-                            let sp2 = sm2.support_point(&relative_pos12, penetration_dir1)
-                                + canonical_center1;
-                            let test_dist = (sp2 - sp1).dot(-penetration_dir1);
-                            let keep = test_dist < pt.dist;
-
-                            if !keep {
-                                // We don’t want to keep this point as it is an incorrect penetration
-                                // caused by the canonical shape expansion.
-                                continue;
+                    if leaves_tried == LeavesTried::Near {
+                        // The voxels that have the canonical shape of this manifold, and that the points are on, are not only the ones that were near the leaf and made the manifold:
+                        // the points of a face that are farther from a leaf that is turned against it are on the voxels along the face. So the points are asked for the voxels they are in
+                        // (once, by the voxel that made the manifold), and not the voxels for the points, which is what the voxels that are all gone over do below.
+                        if !manifold_updated {
+                            let widen = Vector::splat(2.0 * NEAR_SLACK);
+                            for (i, pt) in manifold.points.iter().enumerate() {
+                                let place = if flipped {
+                                    manifold.subshape_pos2().transform_point(pt.local_p2)
+                                } else {
+                                    manifold.subshape_pos1().transform_point(pt.local_p1)
+                                };
+                                let low = voxels1.voxel_at_point(place - widen).max(region_mins);
+                                let high = (voxels1.voxel_at_point(place + widen) + IVector::ONE)
+                                    .min(region_maxs);
+                                for other in voxels1.voxels_in_range(low, high) {
+                                    let other_type = other.state.voxel_type();
+                                    if other_type == VoxelType::Empty
+                                        || other_type == VoxelType::Interior
+                                        || CanonicalVoxelShape::from_voxel(voxels1, &other)
+                                            .workspace_key
+                                            != canon1.workspace_key
+                                    {
+                                        continue;
+                                    }
+                                    if pt.dist < 0.0 {
+                                        let cuboid1 = Cuboid::new(radius1);
+                                        let sp1 = cuboid1.local_support_point(-penetration_dir1)
+                                            + other.center;
+                                        let sm2 = part_shape2
+                                            .as_support_map()
+                                            .expect("Unsupported collision pair.");
+                                        let sp2 = sm2
+                                            .support_point(&relative_pos12, penetration_dir1)
+                                            + canonical_center1;
+                                        let test_dist = (sp2 - sp1).dot(-penetration_dir1);
+                                        if test_dist >= pt.dist {
+                                            continue;
+                                        }
+                                    }
+                                    sub_detector.selected_contacts |= (test_voxel
+                                        .contains_local_point(place - other.center)
+                                        as u32)
+                                        << i;
+                                }
                             }
                         }
+                    } else {
+                        for (i, pt) in manifold.points.iter().enumerate() {
+                            if pt.dist < 0.0 {
+                                // If this is a penetration, double-check that we are not hitting the
+                                // interior of the infinitely expanded canonical shape by checking if
+                                // the opposite normal had led to a better vector.
+                                let cuboid1 = Cuboid::new(radius1);
+                                let sp1 =
+                                    cuboid1.local_support_point(-penetration_dir1) + vox1.center;
+                                let sm2 = part_shape2
+                                    .as_support_map()
+                                    .expect("Unsupported collision pair.");
+                                let sp2 = sm2.support_point(&relative_pos12, penetration_dir1)
+                                    + canonical_center1;
+                                let test_dist = (sp2 - sp1).dot(-penetration_dir1);
+                                let keep = test_dist < pt.dist;
 
-                        let pt_in_voxel_space = if flipped {
-                            manifold.subshape_pos2().transform_point(pt.local_p2) - vox1.center
-                        } else {
-                            manifold.subshape_pos1().transform_point(pt.local_p1) - vox1.center
-                        };
-                        sub_detector.selected_contacts |=
-                            (test_voxel.contains_local_point(pt_in_voxel_space) as u32) << i;
+                                if !keep {
+                                    // We don’t want to keep this point as it is an incorrect penetration
+                                    // caused by the canonical shape expansion.
+                                    continue;
+                                }
+                            }
+
+                            let pt_in_voxel_space = if flipped {
+                                manifold.subshape_pos2().transform_point(pt.local_p2) - vox1.center
+                            } else {
+                                manifold.subshape_pos1().transform_point(pt.local_p1) - vox1.center
+                            };
+                            sub_detector.selected_contacts |=
+                                (test_voxel.contains_local_point(pt_in_voxel_space) as u32) << i;
+                        }
                     }
                 });
             };
@@ -344,6 +431,25 @@ pub(crate) fn contact_manifolds_voxels_composite_shape_impl<ManifoldData, Contac
                 for leaf_id in bvh2.intersect_aabb(&wanted) {
                     detect_hit(leaf_id);
                 }
+            }
+        }
+    }
+
+    // The manifolds in the order they were in.
+    if leaves_tried == LeavesTried::Near && places.windows(2).any(|pair| pair[0] > pair[1]) {
+        let mut order: Vec<usize> = (0..manifolds.len()).collect();
+        order.sort_by_key(|&index| places[index]);
+        let mut now_at = vec![0; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            now_at[old] = new;
+        }
+        let mut slots: Vec<Option<_>> = manifolds.drain(..).map(Some).collect();
+        for &old in &order {
+            manifolds.extend(slots[old].take());
+        }
+        for sub_detector in workspace.sub_detectors.values_mut() {
+            if sub_detector.timestamp == new_timestamp {
+                sub_detector.manifold_id = now_at[sub_detector.manifold_id];
             }
         }
     }
@@ -428,40 +534,29 @@ mod tests {
         Compound::new(shapes)
     }
 
-    /// What a step made of the contacts that the solver takes (those within `prediction`), in a form that is the same when they are: for each manifold that has a point,
-    /// the leaf and the points (`flipped` says which of the two ids of a manifold is the leaf's). (Not the voxel that a manifold is said to be of: the first that is near it is, and which that is does not matter to anything.)
-    fn points_of(
-        manifolds: &[Manifold],
-        prediction: Real,
-        deepest: Real,
-        flipped: bool,
-    ) -> Vec<(u32, Vec<String>)> {
-        let mut found: Vec<_> = manifolds
+    /// What a step made of the contacts, in a form that is the same when they are: each manifold that has a point no farther than `reach`, in the order the manifolds are in,
+    /// with the voxel and the leaf it is named for and all its points (the other manifolds are not compared: see `compare`).
+    fn contacts_of(manifolds: &[Manifold], reach: Real) -> Vec<(u32, u32, Vec<String>)> {
+        manifolds
             .iter()
+            .filter(|manifold| manifold.points.iter().any(|point| point.dist <= reach))
             .map(|manifold| {
                 (
-                    if flipped {
-                        manifold.subshape1
-                    } else {
-                        manifold.subshape2
-                    },
+                    manifold.subshape1,
+                    manifold.subshape2,
                     manifold
                         .points
                         .iter()
-                        .filter(|point| point.dist <= prediction && point.dist >= -deepest)
                         .map(|point| {
                             format!(
                                 "{:?} {:?} {:?} {:?} {:?}",
                                 point.local_p1, point.local_p2, point.dist, point.fid1, point.fid2
                             )
                         })
-                        .collect::<Vec<_>>(),
+                        .collect(),
                 )
             })
-            .filter(|(_, points)| !points.is_empty())
-            .collect();
-        found.sort();
-        found
+            .collect()
     }
 
     struct Run {
@@ -501,10 +596,10 @@ mod tests {
     }
 
     /// Makes steps of bodies of voxels in boxes, `turned` being how many of the boxes are turned, and checks that the leaves tried only where they are near the voxel make the
-    /// contacts that every leaf the canonical shape touches does, in the first step and in the steps after it (which keep the manifolds that are there), with the voxels first
-    /// or second, for the points that are at most `deepest` into a leaf. Returns the number of manifolds with a point that were checked, and the number of manifolds there were with
-    /// every leaf and with only the near ones.
-    fn compare(turned: f32, deepest: Real) -> (usize, usize, usize) {
+    /// manifolds that every leaf the canonical shape touches does, to the bit and in the same order, for those that have a point within a voxel's size and the prediction distance
+    /// of their leaf: in the first step and in the steps after it (which keep the manifolds that are there), with the voxels first or second. Returns the number of manifolds
+    /// that were checked, and the number of manifolds there were with every leaf and with only the near ones.
+    fn compare(turned: f32) -> (usize, usize, usize) {
         let (mut manifolds_with_every_leaf, mut manifolds_with_the_near_ones, mut checked) =
             (0, 0, 0);
         for seed in 0..80 {
@@ -552,20 +647,23 @@ mod tests {
                     prediction,
                     flipped,
                 );
-                let found_near = points_of(&near.manifolds, prediction, deepest, flipped);
-                let found_every = points_of(&every.manifolds, prediction, deepest, flipped);
-                let only_near: Vec<_> = found_near
-                    .iter()
-                    .filter(|manifold| !found_every.contains(manifold))
-                    .collect();
-                let only_every: Vec<_> = found_every
-                    .iter()
-                    .filter(|manifold| !found_near.contains(manifold))
-                    .collect();
-                assert!(
-                    only_near.is_empty() && only_every.is_empty(),
-                    "seed {seed}, step {step}, flipped {flipped}: only with the near leaves {only_near:?}, only with every leaf {only_every:?}"
-                );
+                // (A manifold of the old way with no point so near its leaf is of a canonical shape that no voxel near the leaf has: it is not made now, and is left out of both. Its
+                // points are all farther than a voxel from the leaf, so the solver of a body that moves less than a voxel in a step takes none of them.)
+                let reach = prediction + 1.0 + NEAR_SLACK;
+                let found_near = contacts_of(&near.manifolds, reach);
+                let found_every = contacts_of(&every.manifolds, reach);
+                if found_near != found_every {
+                    let first = (0..found_near.len().max(found_every.len()))
+                        .find(|&i| found_near.get(i) != found_every.get(i))
+                        .unwrap();
+                    panic!(
+                        "seed {seed}, step {step}, flipped {flipped}: {} manifolds with the near leaves, {} with every leaf; the first difference, at {first}: near {:?}, every {:?}",
+                        found_near.len(),
+                        found_every.len(),
+                        found_near.get(first),
+                        found_every.get(first)
+                    );
+                }
                 manifolds_with_every_leaf += every.manifolds.len();
                 manifolds_with_the_near_ones += near.manifolds.len();
                 checked += found_near.len();
@@ -587,21 +685,19 @@ mod tests {
         )
     }
 
-    /// For boxes that are not turned (those of terrain), the leaves tried only where they are near make the contacts that the solver takes (those that are within
-    /// `prediction`, and no deeper than a voxel: a body that moves no more than a voxel in a step is not deeper) that every leaf that the canonical shape touches does.
+    /// For boxes that are not turned (those of terrain), the leaves tried only where they are near make the manifolds that every leaf that the canonical shape touches does.
     #[test]
     fn near_leaves_make_the_contacts_of_every_leaf_against_boxes_that_are_not_turned() {
-        let (checked, every, near) = compare(0.0, 1.0);
+        let (checked, every, near) = compare(0.0);
         // (The test is of something if there were contacts, and if there were manifolds with none to leave out.)
         assert!(checked > 200, "{checked} manifolds with points");
         assert!(near * 2 < every, "{near} against {every}");
     }
 
-    /// The same for boxes that are turned, half of them. (Deeper than a voxel and a half, a box makes points of a face that are not by it, and which of those are kept depends
-    /// on which voxels have been tried.)
+    /// The same for boxes that are turned, half of them.
     #[test]
     fn near_leaves_make_the_contacts_of_every_leaf_against_boxes_that_are_turned() {
-        let (checked, every, near) = compare(0.5, 1.0);
+        let (checked, every, near) = compare(0.5);
         assert!(checked > 100, "{checked} manifolds with points");
         assert!(near * 2 < every, "{near} against {every}");
     }
@@ -654,12 +750,12 @@ mod tests {
             false,
         );
         assert_eq!(
-            points_of(&run.manifolds, 0.1, 1.0, false),
-            points_of(&every.manifolds, 0.1, 1.0, false)
+            contacts_of(&run.manifolds, 1.2),
+            contacts_of(&every.manifolds, 1.2)
         );
         // (Of 600 voxels of the surface and 300 boxes there are some thousands of pairs that overlap.)
         assert!(
-            every.manifolds.len() > 10 * run.manifolds.len(),
+            every.manifolds.len() > 5 * run.manifolds.len(),
             "{} against {}",
             run.manifolds.len(),
             every.manifolds.len()
